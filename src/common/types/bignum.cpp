@@ -17,6 +17,8 @@ void Bignum::ThrowInvalidBlobSize(idx_t size) {
 
 void Bignum::Verify(const bignum_t &input) {
 #ifdef DEBUG
+	// The prefix must match the blob, a mismatch means a missing string_t::Finalize() call
+	input.data.VerifyCharacters();
 	// Size must be >= 4
 	idx_t bignum_bytes = input.data.GetSize();
 	if (bignum_bytes < 4) {

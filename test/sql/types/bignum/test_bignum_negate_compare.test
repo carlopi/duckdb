@@ -1,0 +1,71 @@
+# name: test/sql/types/bignum/test_bignum_negate_compare.test
+# description: Compare against a negated BIGNUM that is computed at runtime (issue #28044)
+# group: [bignum]
+
+statement ok
+CREATE TABLE numbers AS SELECT i, s::BIGNUM AS v, '170141183460469231731687303715884105728'::BIGNUM AS m FROM (VALUES (1, '-18446744073709551616'), (2, '-170141183460469231731687303715884105728'), (3, '-340282366920938463463374607431768211456')) t(i, s)
+
+query III
+SELECT i, v > -m, v = -m FROM numbers ORDER BY i
+----
+1	true	false
+2	false	true
+3	false	false
+
+# negating a VARCHAR cast inside a lambda: the negated constant is computed at runtime per chunk
+query I
+SELECT list_transform([('1' || repeat('7', 50))::BIGNUM, 12345::BIGNUM], lambda x: x > -('1' || repeat('0', 100))::BIGNUM)
+----
+[true, true]
+
+query I
+SELECT list_transform([('1' || repeat('7', 50))::BIGNUM, 12345::BIGNUM], lambda x: x < -('1' || repeat('0', 100))::BIGNUM)
+----
+[false, false]
+
+query I
+SELECT list_transform([('1' || repeat('7', 50))::BIGNUM, 12345::BIGNUM], lambda x: x = -('1' || repeat('0', 100))::BIGNUM)
+----
+[false, false]
+
+# one-element list
+query I
+SELECT list_transform([12345::BIGNUM], lambda x: x > -('1' || repeat('0', 100))::BIGNUM)
+----
+[true]
+
+# list comprehension syntax
+query I
+SELECT [x > -('1' || repeat('0', 100))::BIGNUM FOR x IN [('1' || repeat('7', 50))::BIGNUM, 12345::BIGNUM]]
+----
+[true, true]
+
+# the same negated constant compared outside a lambda
+query II
+SELECT ('1' || repeat('7', 50))::BIGNUM > -('1' || repeat('0', 100))::BIGNUM, 12345::BIGNUM > -('1' || repeat('0', 100))::BIGNUM
+----
+true	true
+
+# negation of a computed BIGNUM instead of a VARCHAR cast
+query I
+SELECT list_transform([('1' || repeat('7', 50))::BIGNUM, 12345::BIGNUM], lambda x: x > -(10::BIGNUM ** 100))
+----
+[true, true]
+
+# a negative value written as a literal instead of a negation
+query I
+SELECT list_transform([('1' || repeat('7', 50))::BIGNUM, 12345::BIGNUM], lambda x: x > ('-1' || repeat('0', 100))::BIGNUM)
+----
+[true, true]
+
+# negated constant small enough for an inlined string
+query I
+SELECT list_transform([('1' || repeat('7', 50))::BIGNUM, 12345::BIGNUM], lambda x: x > -('1' || repeat('0', 5))::BIGNUM)
+----
+[true, true]
+
+# the negated value itself round-trips correctly through the lambda
+query I
+SELECT list_transform([1::BIGNUM], lambda x: (-('1' || repeat('0', 100))::BIGNUM)::VARCHAR = '-1' || repeat('0', 100))
+----
+[true]
