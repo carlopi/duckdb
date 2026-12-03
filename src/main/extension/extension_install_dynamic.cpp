@@ -305,8 +305,9 @@ InstallFromHttpUrl(DatabaseInstance &db, const string &url, const string &extens
 			                  message, response->GetRequestError());
 		}
 		// if this was not a request error this means the server responded - report the response status and response
-		throw HTTPException(*response, "Failed to download extension \"%s\" at URL \"%s\" (HTTP %n)\n%s",
-		                    extension_name, url, int(response->status), message);
+		throw HTTPException(response->raw_status, response->body, response->headers, response->reason,
+		                    "Failed to download extension \"%s\" at URL \"%s\" (%s)\n%s", extension_name, url,
+		                    HTTPUtil::StatusDescription(*response), message);
 	}
 	if (response->status == HTTPStatusCode::NotModified_304 && install_info) {
 		return install_info;

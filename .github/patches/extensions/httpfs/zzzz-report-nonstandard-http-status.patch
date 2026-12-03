@@ -1,0 +1,83 @@
+diff --git a/src/http/http_request.cpp b/src/http/http_request.cpp
+index 7979a9b..40614c9 100644
+--- a/src/http/http_request.cpp
++++ b/src/http/http_request.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "duckdb/common/exception/http_exception.hpp"
+ #include "duckdb/common/helper.hpp"
++#include "duckdb/common/string_util.hpp"
+ #include "duckdb/common/types/time.hpp"
+ 
+ namespace duckdb {
+@@ -314,8 +315,20 @@ const char *HTTPFSUtil::GetRequestMethod(RequestType request_type) {
+ HTTPException HTTPFSUtil::GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
+                                              const string &operation, const string &display_url,
+                                              const string &details) {
+-	return HTTPException(response, "HTTP %s error %s '%s' (HTTP %d %s)%s", GetRequestMethod(request_type), operation,
+-	                     display_url, response.status, GetStatusMessage(response.status), details);
++	string redirect_note;
++	// name the final URL of a redirected request; a non-HTTP display URL (e.g. s3://) legitimately differs from it
++	if (!response.url.empty() && response.url != display_url &&
++	    (StringUtil::StartsWith(display_url, "http://") || StringUtil::StartsWith(display_url, "https://"))) {
++		redirect_note = StringUtil::Format(" (redirected to '%s')", response.url);
++	}
++	if (response.status == HTTPStatusCode::INVALID && response.raw_status != 0) {
++		// a non-standard code the status enum cannot represent: report what the server really sent
++		return HTTPException(response.raw_status, response.body, response.headers, response.reason,
++		                     "HTTP %s error %s '%s'%s (HTTP %d (non-standard))%s", GetRequestMethod(request_type),
++		                     operation, display_url, redirect_note, response.raw_status, details);
++	}
++	return HTTPException(response, "HTTP %s error %s '%s'%s (HTTP %d %s)%s", GetRequestMethod(request_type), operation,
++	                     display_url, redirect_note, response.status, GetStatusMessage(response.status), details);
+ }
+ 
+ HTTPException HTTPFileSystem::GetHTTPError(FileHandle &, const HTTPResponse &response, RequestType request_type,
+diff --git a/src/http/httpfs_curl_client.cpp b/src/http/httpfs_curl_client.cpp
+index 3c9565c..69a7b8f 100644
+--- a/src/http/httpfs_curl_client.cpp
++++ b/src/http/httpfs_curl_client.cpp
+@@ -761,8 +761,8 @@ private:
+ 	}
+ 
+ 	unique_ptr<HTTPResponse> TransformResponseCurl(CURLcode res, bool include_body = true) {
+-		auto status_code = HTTPUtil::ToStatusCode(request_info->response_code);
+-		auto response = make_uniq<HTTPResponse>(status_code);
++		// the integer constructor keeps the status line as received, also for non-standard codes (e.g. a 618)
++		auto response = make_uniq<HTTPResponse>(static_cast<int32_t>(request_info->response_code));
+ 		if (res != CURLcode::CURLE_OK) {
+ 			long os_errno = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
+ 			curl_easy_getinfo(*curl, CURLINFO_OS_ERRNO, &os_errno);
+@@ -776,8 +776,11 @@ private:
+ 		if (include_body) {
+ 			response->body = request_info->body;
+ 		}
+-		response->url = request_info->url;
+-		response->reason = HTTPUtil::GetStatusMessage(status_code);
++		// the URL of the final hop when curl followed redirects
++		char *effective_url = nullptr;
++		curl_easy_getinfo(*curl, CURLINFO_EFFECTIVE_URL, &effective_url);
++		response->url = effective_url && effective_url[0] ? string(effective_url) : request_info->url;
++		response->reason = HTTPUtil::GetStatusMessage(response->status);
+ 		if (!request_info->header_collection.empty()) {
+ 			response->headers = request_info->header_collection.back();
+ 			// We should not return __RESPONSE_STATUS__ to the user. It's only there for debugging.
+diff --git a/src/http/httpfs_httplib_client.cpp b/src/http/httpfs_httplib_client.cpp
+index 8534f03..81dcf92 100644
+--- a/src/http/httpfs_httplib_client.cpp
++++ b/src/http/httpfs_httplib_client.cpp
+@@ -267,8 +267,12 @@ private:
+ 	}
+ 
+ 	static unique_ptr<HTTPResponse> TransformResponse(const duckdb_httplib_openssl::Response &response) {
+-		auto status_code = HTTPUtil::ToStatusCode(response.status);
+-		auto result = make_uniq<HTTPResponse>(status_code);
++		// the integer constructor keeps the status line as received, also for non-standard codes (e.g. a 618)
++		auto result = make_uniq<HTTPResponse>(static_cast<int32_t>(response.status));
++		if (!response.location.empty()) {
++			// the URL of the final hop when httplib followed redirects
++			result->url = response.location;
++		}
+ 		result->body = response.body;
+ 		result->reason = response.reason;
+ 		for (auto &entry : response.headers) {
