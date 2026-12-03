@@ -272,11 +272,15 @@ static string BuildLogURL(const BaseRequest &request, bool redact_http_logs) {
 	return url;
 }
 
-static string HTTPStatusToLogString(HTTPStatusCode status) {
+static string HTTPStatusToLogString(const HTTPResponse &response) {
+	if (response.status == HTTPStatusCode::INVALID && response.raw_status != 0) {
+		// a non-standard code the enum cannot represent
+		return to_string(response.raw_status);
+	}
 	try {
-		return EnumUtil::ToString(status);
+		return EnumUtil::ToString(response.status);
 	} catch (const NotImplementedException &) {
-		return to_string(static_cast<uint16_t>(status));
+		return to_string(static_cast<uint16_t>(response.status));
 	}
 }
 
@@ -300,7 +304,7 @@ string HTTPLogType::ConstructLogMessage(BaseRequest &request, optional_ptr<HTTPR
 	Value response_value;
 	if (response) {
 		child_list_t<Value> response_child_list = {
-		    {"status", Value(HTTPStatusToLogString(response->status))},
+		    {"status", Value(HTTPStatusToLogString(*response))},
 		    {"reason", Value(response->reason.empty() ? response->GetRequestError() : response->reason)},
 		    {"headers", CreateHTTPHeadersValue(response->headers, HTTPResponseHeaderAllowList(), redact_http_logs)},
 		};

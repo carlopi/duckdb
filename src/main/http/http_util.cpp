@@ -91,7 +91,11 @@ HTTPHeaders::header_values_t HTTPHeaders::GetHeaderValues(const string &key) con
 	return values;
 }
 
-HTTPResponse::HTTPResponse(HTTPStatusCode code) : status(code) {
+HTTPResponse::HTTPResponse(HTTPStatusCode code) : status(code), raw_status(static_cast<int32_t>(code)) {
+}
+
+HTTPResponse::HTTPResponse(int32_t raw_status_code)
+    : status(HTTPUtil::ToStatusCode(raw_status_code)), raw_status(raw_status_code) {
 }
 
 HTTPResponse::~HTTPResponse() = default;
@@ -140,8 +144,23 @@ bool HTTPResponse::ShouldRetry() const {
 		// request errors are eligible for retry
 		return true;
 	}
+	if (status == HTTPStatusCode::INVALID && raw_status != 0) {
+		// A non-standard status (e.g. a 618 from an intermediary): codes >= 500 describe the server side, like a
+		// 5xx, and can clear up on a retry; lower codes describe the request, like a 4xx, and are final.
+		return raw_status >= 500;
+	}
 	// Core judges by status only; what a service says in the body is the provider's call (HTTPUtil::ShouldRetry).
 	return HTTPUtil::IsRetryableStatus(status);
+}
+
+string HTTPUtil::StatusDescription(const HTTPResponse &response) {
+	if (response.raw_status == 0) {
+		return "no HTTP response";
+	}
+	if (response.status == HTTPStatusCode::INVALID) {
+		return StringUtil::Format("HTTP %d (non-standard)", response.raw_status);
+	}
+	return StringUtil::Format("HTTP %d", response.raw_status);
 }
 
 bool HTTPUtil::IsRetryableStatus(HTTPStatusCode status) {
@@ -440,7 +459,7 @@ static unique_ptr<HTTPResponse> ResponseFromError(const ErrorData &error) {
 	    !TryCast::Operation<string_t, int32_t>(string_t(status_entry->second), status_code)) {
 		return nullptr;
 	}
-	auto response = make_uniq<HTTPResponse>(HTTPUtil::ToStatusCode(status_code));
+	auto response = make_uniq<HTTPResponse>(status_code);
 	for (auto &entry : extra_info) {
 		if (entry.first == "response_body") {
 			response->body = entry.second;
@@ -488,7 +507,8 @@ HTTPUtil::RunRequestWithRetry(const std::function<unique_ptr<HTTPResponse>(void)
 		    params.http_util.PrepareAttempt(request, attempt, retry_budget->MaxAttempts());
 		    try {
 			    response = on_request();
-			    if (response) {
+			    if (response && response->url.empty()) {
+				    // a client that followed redirects records the final URL; otherwise it is the requested one
 				    response->url = request.url;
 			    }
 		    } catch (const std::exception &e) {
@@ -581,8 +601,14 @@ HTTPUtil::RunRequestWithRetry(const std::function<unique_ptr<HTTPResponse>(void)
 		throw IOException(caught_error.ExtraInfo(), caught_error.RawMessage() + quota_note);
 	}
 	if (response && !response->HasRequestError()) {
-		throw HTTPException(*response, "Request returned HTTP %d for HTTP %s to '%s'%s",
-		                    static_cast<int>(response->status), method, request.url, quota_note);
+		string redirect_note;
+		if (!response->url.empty() && response->url != request.url) {
+			redirect_note = StringUtil::Format(" (redirected to '%s')", response->url);
+		}
+		// The explicit constructor carries the raw status, which the response's status drops for non-standard codes
+		throw HTTPException(response->raw_status, response->body, response->headers, response->reason,
+		                    "Request returned %s for HTTP %s to '%s'%s%s", StatusDescription(*response), method,
+		                    request.url, redirect_note, quota_note);
 	}
 	string error = response ? response->GetError() : "Unknown error";
 	throw IOException("%s error for HTTP %s to '%s'%s", error, method, request.url, quota_note);

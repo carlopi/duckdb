@@ -183,10 +183,14 @@ private:
 
 struct HTTPResponse {
 	explicit HTTPResponse(HTTPStatusCode code);
+	//! From the integer status line as received: preserves codes the enum cannot represent (e.g. a 618)
+	explicit HTTPResponse(int32_t raw_status_code);
 	// Out-of-line so the symbol is emitted/exported for loadable (WASM side-module) extensions.
 	DUCKDB_API ~HTTPResponse();
 
 	HTTPStatusCode status;
+	//! The status line as received; 0 means no status line arrived, non-standard codes map status to INVALID
+	int32_t raw_status = 0;
 	string url;
 	string body;
 	string request_error;
@@ -433,6 +437,8 @@ public:
 	static void DecomposeURL(const string &url, string &path_out, string &proto_host_port_out);
 	static HTTPStatusCode ToStatusCode(int32_t status_code);
 	static string GetStatusMessage(HTTPStatusCode status);
+	//! A response's status for error messages: "HTTP 404", "HTTP 618 (non-standard)" or "no HTTP response"
+	DUCKDB_API static string StatusDescription(const HTTPResponse &response);
 	static bool IsHTTPProtocol(const string &url);
 	static void BumpToSecureProtocol(string &url);
 	static string CreateSignatureV4(EncryptionUtil &encryption_util, const SignatureV4Params &sig_params);

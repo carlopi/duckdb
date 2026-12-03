@@ -115,7 +115,8 @@ set(TEST_API_OBJECTS
     test_group_commit_bound.cpp
     test_deferred_checkpoint_publication.cpp
     test_data_table_scan_without_row_groups.cpp
-    test_no_destructor.cpp)
+    test_no_destructor.cpp
+    test_http_nonstandard_status.cpp)
 
 if(NOT WIN32)
   set(TEST_API_OBJECTS ${TEST_API_OBJECTS} test_read_only.cpp)

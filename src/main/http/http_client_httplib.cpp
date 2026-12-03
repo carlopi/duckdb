@@ -89,8 +89,11 @@ public:
 
 private:
 	unique_ptr<HTTPResponse> TransformResponse(const duckdb_httplib::Response &response) {
-		auto status_code = HTTPUtil::ToStatusCode(response.status);
-		auto result = make_uniq<HTTPResponse>(status_code);
+		auto result = make_uniq<HTTPResponse>(static_cast<int32_t>(response.status));
+		if (!response.location.empty()) {
+			// the URL of the final hop when httplib followed redirects
+			result->url = response.location;
+		}
 		result->body = response.body;
 		result->reason = response.reason;
 		for (auto &entry : response.headers) {
