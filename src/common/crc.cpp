@@ -287,7 +287,7 @@ struct CrcEngine {
 	//! contiguous blocks, merged with Combine.
 	template <int LANES>
 	static T MultiReg(T r, const unsigned char *p, size_t len) {
-		size_t block = (len / (LANES * 16)) * 16; // bytes per stream, 16-aligned
+		size_t block = (len / (LANES * size_t(16))) * 16; // bytes per stream, 16-aligned
 		if (block == 0) {
 			return SlicedReg(r, p, len);
 		}
@@ -365,7 +365,7 @@ DUCKDB_CRC_TARGET_CRC uint32_t HwSingleReg32(uint32_t r, const unsigned char *p,
 template <bool CASTAGNOLI>
 DUCKDB_CRC_TARGET_CRC uint32_t HwMultiReg32(uint32_t r, const unsigned char *p, size_t len) {
 	using Engine = HwEngine32<CASTAGNOLI>;
-	size_t block = (len / (HW_LANES * 8)) * 8;
+	size_t block = (len / (HW_LANES * size_t(8))) * 8;
 	uint32_t reg[HW_LANES];
 	reg[0] = r;
 	for (int k = 1; k < HW_LANES; k++) {
@@ -413,7 +413,7 @@ uint32_t HwReg32(uint32_t r, const unsigned char *p, size_t len) {
 #ifdef DUCKDB_CRC_HW_CLMUL64
 
 constexpr int PMULL_ACCS = 8;
-constexpr size_t PMULL_STRIDE = PMULL_ACCS * 16;
+constexpr size_t PMULL_STRIDE = PMULL_ACCS * size_t(16);
 // Below this the fold setup dominates.
 constexpr size_t PMULL_THRESHOLD = 256;
 
@@ -492,7 +492,7 @@ DUCKDB_CRC_TARGET_PMULL uint64_t HwRegPmull64(uint64_t r, const unsigned char *p
 	static const PmullConsts64 c;
 	CrcVec128 acc[PMULL_ACCS];
 	for (int k = 0; k < PMULL_ACCS; k++) {
-		acc[k] = VecLoad(p + 16 * k);
+		acc[k] = VecLoad(p + size_t(16) * k);
 	}
 	// the incoming register enters through the first 8 message bytes
 	acc[0] = VecXor(acc[0], VecFromU64(r));
@@ -500,7 +500,7 @@ DUCKDB_CRC_TARGET_PMULL uint64_t HwRegPmull64(uint64_t r, const unsigned char *p
 	len -= PMULL_STRIDE;
 	while (len >= PMULL_STRIDE) {
 		for (int k = 0; k < PMULL_ACCS; k++) {
-			acc[k] = VecXor(PmullFold(acc[k], c.stride_lo, c.stride_hi), VecLoad(p + 16 * k));
+			acc[k] = VecXor(PmullFold(acc[k], c.stride_lo, c.stride_hi), VecLoad(p + size_t(16) * k));
 		}
 		p += PMULL_STRIDE;
 		len -= PMULL_STRIDE;
