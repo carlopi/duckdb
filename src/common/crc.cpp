@@ -11,12 +11,143 @@
 // precomputed on first use (thread-safe magic static), and because init ==
 // xorout it works directly on finalized values: crc(AB) = M^|B| * crc(A) ^
 // crc(B). The portable code is plain C++17 with no includes beyond
-// <cstddef>/<cstdint>, so the unit builds for any target, including wasm. All
-// thresholds and lane counts were measured; the benchmark table is in the PR
-// text.
+// <cstddef>/<cstdint>, so the unit builds for any target, including wasm. On
+// CPUs with CRC or carry-less-multiply instructions (aarch64 FEAT_CRC/PMULL,
+// x86-64 SSE4.2/PCLMULQDQ) a hardware kernel is selected at runtime; every
+// hardware path falls back to the portable code and is bit-identical to it
+// (enforced by the [crc] tests). All thresholds and lane counts were measured;
+// the benchmark table is in the PR text.
+
+//===--------------------------------------------------------------------===//
+// Hardware kernel support: compile-time gates and runtime CPU detection
+//===--------------------------------------------------------------------===//
+
+// aarch64: the CRC32/CRC32C instructions (FEAT_CRC) and the 64x64 carry-less
+// multiply (FEAT_PMULL, the "aes" crypto extension). If the compile target has
+// the feature (e.g. -march=...+crc, or Apple Silicon where it is baseline) the
+// intrinsics are usable directly; otherwise gcc >= 10 / non-Apple clang >= 16
+// compile them per-function via a target attribute and the CPU is probed at
+// runtime. Everything else keeps the portable kernels.
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)) && defined(__has_include)
+#if (defined(__linux__) || defined(__APPLE__)) &&                                                                      \
+    ((defined(__clang_major__) && !defined(__apple_build_version__) && __clang_major__ >= 16) ||                       \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 10))
+#define DUCKDB_CRC_TARGET_ATTR 1
+#endif
+#if __has_include(<arm_acle.h>) && (defined(__ARM_FEATURE_CRC32) || defined(DUCKDB_CRC_TARGET_ATTR))
+#define DUCKDB_CRC_AARCH64_CRC 1
+#ifdef __ARM_FEATURE_CRC32
+#define DUCKDB_CRC_TARGET_CRC
+#else
+#define DUCKDB_CRC_TARGET_CRC __attribute__((target("+crc")))
+#endif
+#endif
+#if __has_include(<arm_neon.h>) && (defined(__ARM_FEATURE_AES) || defined(DUCKDB_CRC_TARGET_ATTR))
+#define DUCKDB_CRC_AARCH64_PMULL 1
+#ifdef __ARM_FEATURE_AES
+#define DUCKDB_CRC_TARGET_PMULL
+#else
+#define DUCKDB_CRC_TARGET_PMULL __attribute__((target("+aes")))
+#endif
+#endif
+#endif
+
+// x86-64: the SSE4.2 crc32 instruction (Castagnoli polynomial only - so the
+// hardware CRC-32/IEEE path exists on aarch64 only) and PCLMULQDQ. gcc/clang
+// compile them per-function via target attributes and probe with
+// __builtin_cpu_supports; MSVC is not covered yet (it needs no target
+// attributes, but a different __cpuid-based probe) and keeps the portable
+// kernels.
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && defined(__has_include)
+#if __has_include(<nmmintrin.h>)
+#define DUCKDB_CRC_X86_SSE42 1
+#ifdef __SSE4_2__
+#define DUCKDB_CRC_TARGET_CRC
+#else
+#define DUCKDB_CRC_TARGET_CRC __attribute__((target("sse4.2")))
+#endif
+#endif
+#if __has_include(<wmmintrin.h>) && __has_include(<smmintrin.h>)
+#define DUCKDB_CRC_X86_PCLMUL 1
+#if defined(__PCLMUL__) && defined(__SSE4_1__)
+#define DUCKDB_CRC_TARGET_PMULL
+#else
+#define DUCKDB_CRC_TARGET_PMULL __attribute__((target("pclmul,sse4.1")))
+#endif
+#endif
+#endif
+
+// Umbrella gates the dispatch code looks at: "some hardware CRC32/CRC32C step
+// exists" / "some 64x64 carry-less multiply exists".
+#if defined(DUCKDB_CRC_AARCH64_CRC) || defined(DUCKDB_CRC_X86_SSE42)
+#define DUCKDB_CRC_HW_CRC32 1
+#endif
+#if defined(DUCKDB_CRC_AARCH64_PMULL) || defined(DUCKDB_CRC_X86_PCLMUL)
+#define DUCKDB_CRC_HW_CLMUL64 1
+#endif
+
+#ifdef DUCKDB_CRC_AARCH64_CRC
+#include <arm_acle.h>
+#endif
+#ifdef DUCKDB_CRC_AARCH64_PMULL
+#include <arm_neon.h>
+#endif
+#ifdef DUCKDB_CRC_X86_SSE42
+#include <nmmintrin.h>
+#endif
+#ifdef DUCKDB_CRC_X86_PCLMUL
+#include <smmintrin.h>
+#include <wmmintrin.h>
+#endif
+#if defined(__linux__) && (defined(DUCKDB_CRC_AARCH64_CRC) || defined(DUCKDB_CRC_AARCH64_PMULL))
+#include <sys/auxv.h>
+// stable aarch64 Linux ABI constants
+#ifndef HWCAP_CRC32
+#define HWCAP_CRC32 (1 << 7)
+#endif
+#ifndef HWCAP_PMULL
+#define HWCAP_PMULL (1 << 4)
+#endif
+#endif
 
 namespace duckdb {
 namespace {
+
+//! True when a hardware CRC32/CRC32C step can be used on this CPU.
+bool HasHwCrc32() {
+	static const bool available = [] {
+#if defined(DUCKDB_CRC_X86_SSE42)
+		return bool(__builtin_cpu_supports("sse4.2"));
+#elif !defined(DUCKDB_CRC_AARCH64_CRC)
+		return false;
+#elif defined(__ARM_FEATURE_CRC32)
+		return true; // the compile target guarantees the feature
+#elif defined(__linux__)
+		return (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+#else
+		return true; // __APPLE__: FEAT_CRC is present on every Apple aarch64 core
+#endif
+	}();
+	return available;
+}
+
+//! True when a 64x64 carry-less multiply can be used on this CPU.
+bool HasHwPmull() {
+	static const bool available = [] {
+#if defined(DUCKDB_CRC_X86_PCLMUL)
+		return bool(__builtin_cpu_supports("pclmul")) && bool(__builtin_cpu_supports("sse4.1"));
+#elif !defined(DUCKDB_CRC_AARCH64_PMULL)
+		return false;
+#elif defined(__ARM_FEATURE_AES)
+		return true; // the compile target guarantees the feature
+#elif defined(__linux__)
+		return (getauxval(AT_HWCAP) & HWCAP_PMULL) != 0;
+#else
+		return true; // __APPLE__: FEAT_PMULL is present on every Apple aarch64 core
+#endif
+	}();
+	return available;
+}
 
 //===--------------------------------------------------------------------===//
 // The engine
@@ -192,6 +323,202 @@ T PortableValue(T crc, const void *data, size_t len) {
 	return ENGINE::RegOut(r);
 }
 
+//===--------------------------------------------------------------------===//
+// Hardware kernels: CRC32/CRC32C instructions, 3 interleaved streams
+//===--------------------------------------------------------------------===//
+
+#ifdef DUCKDB_CRC_HW_CRC32
+
+// From what size on the interleaved kernel beats the single chain (below it
+// the stream merges dominate).
+constexpr size_t HW_MULTI_THRESHOLD = 4096;
+constexpr int HW_LANES = 3;
+
+template <bool CASTAGNOLI>
+using HwEngine32 = CrcEngine<uint32_t, CASTAGNOLI ? CRC32C_POLY : CRC32IEEE_POLY>;
+
+//! 8 message bytes through the CRC instruction. aarch64 FEAT_CRC covers both
+//! polynomials; the x86-64 instruction only implements Castagnoli, and the
+//! dispatch never instantiates CASTAGNOLI=false there.
+template <bool CASTAGNOLI>
+DUCKDB_CRC_TARGET_CRC inline uint32_t HwStep8(uint32_t r, const unsigned char *p) {
+#ifdef DUCKDB_CRC_AARCH64_CRC
+	return CASTAGNOLI ? __crc32cd(r, Load64LE(p)) : __crc32d(r, Load64LE(p));
+#else
+	static_assert(CASTAGNOLI, "the x86-64 crc32 instruction only implements the Castagnoli polynomial");
+	return uint32_t(_mm_crc32_u64(r, Load64LE(p)));
+#endif
+}
+
+template <bool CASTAGNOLI>
+DUCKDB_CRC_TARGET_CRC uint32_t HwSingleReg32(uint32_t r, const unsigned char *p, size_t len) {
+	while (len >= 8) {
+		r = HwStep8<CASTAGNOLI>(r, p);
+		p += 8;
+		len -= 8;
+	}
+	return HwEngine32<CASTAGNOLI>::SlicedReg(r, p, len); // <= 7 tail bytes
+}
+
+//! Same shape as the engine's MultiReg, but each chain is the
+//! 8-bytes-per-instruction CRC instruction instead of the slicing tables.
+template <bool CASTAGNOLI>
+DUCKDB_CRC_TARGET_CRC uint32_t HwMultiReg32(uint32_t r, const unsigned char *p, size_t len) {
+	using Engine = HwEngine32<CASTAGNOLI>;
+	size_t block = (len / (HW_LANES * 8)) * 8;
+	uint32_t reg[HW_LANES];
+	reg[0] = r;
+	for (int k = 1; k < HW_LANES; k++) {
+		reg[k] = 0xFFFFFFFFu;
+	}
+	for (size_t i = 0; i < block; i += 8) {
+		for (int k = 0; k < HW_LANES; k++) {
+			reg[k] = HwStep8<CASTAGNOLI>(reg[k], p + size_t(k) * block + i);
+		}
+	}
+	uint32_t v = Engine::RegOut(reg[0]);
+	for (int k = 1; k < HW_LANES; k++) {
+		v = Engine::Combine(v, Engine::RegOut(reg[k]), block);
+	}
+	return HwSingleReg32<CASTAGNOLI>(Engine::RegIn(v), p + size_t(HW_LANES) * block, len - size_t(HW_LANES) * block);
+}
+
+template <bool CASTAGNOLI>
+uint32_t HwReg32(uint32_t r, const unsigned char *p, size_t len) {
+	return len >= HW_MULTI_THRESHOLD ? HwMultiReg32<CASTAGNOLI>(r, p, len) : HwSingleReg32<CASTAGNOLI>(r, p, len);
+}
+
+#endif // DUCKDB_CRC_HW_CRC32
+
+//===--------------------------------------------------------------------===//
+// Hardware kernel: CRC-64/NVMe by carry-less-multiply folding (PMULL/PCLMULQDQ)
+//===--------------------------------------------------------------------===//
+//
+// The classic reflected CLMUL CRC (the Intel PCLMULQDQ paper / zlib-ng /
+// aws-checksums shape): keep a 128-bit accumulator congruent (mod P) to the
+// CRC state of the bytes processed so far, as if its 16 bytes were the next
+// message bytes. One fold step advances the accumulator over d message bytes:
+//
+//     acc' = clmul(acc_lo, x^(8d+64-1) mod P) ^ clmul(acc_hi, x^(8d-1) mod P) ^ next16
+//
+// (the -1 absorbs the one-bit shift of a reflected carry-less multiply). Eight
+// accumulators run in one loop: PMULL has multi-cycle latency, so like the
+// table kernels this is dependency-chain-bound, and independent chains
+// overlap. The fold constants are x^n mod P, i.e. pure zero-advances, so they
+// are computed from the existing shift matrices on first use instead of being
+// hardcoded from the literature. The final reduction needs no Barrett step: by
+// the invariant, pushing the last 16 accumulator bytes through the table
+// kernel from register 0 IS the CRC register of everything folded so far.
+
+#ifdef DUCKDB_CRC_HW_CLMUL64
+
+constexpr int PMULL_ACCS = 8;
+constexpr size_t PMULL_STRIDE = PMULL_ACCS * 16;
+// Below this the fold setup dominates.
+constexpr size_t PMULL_THRESHOLD = 256;
+
+//! The reflected-domain fold constant x^(8*nbytes - 1) mod P: a zero-advance
+//! of the register encoding polynomial 1, divided by x once.
+uint64_t PmullFoldConst64(uint64_t nbytes) {
+	uint64_t v = EngineCrc64Nvme::ZeroAdvance(1ull << 63, nbytes);
+	// one inverse LFSR step: the pre-image of v under multiply-by-x
+	uint64_t up = (v << 1) ^ ((v >> 63) ? ((CRC64NVME_POLY << 1) | 1) : 0);
+	return up;
+}
+
+struct PmullConsts64 {
+	uint64_t stride_lo;                  // x^(8*STRIDE+64-1), folds the low (earlier) half
+	uint64_t stride_hi;                  // x^(8*STRIDE-1), folds the high half
+	uint64_t cascade_lo[PMULL_ACCS - 1]; // fold accumulator k forward by (ACCS-1-k)*16 bytes
+	uint64_t cascade_hi[PMULL_ACCS - 1];
+
+	PmullConsts64() {
+		stride_lo = PmullFoldConst64(PMULL_STRIDE + 8);
+		stride_hi = PmullFoldConst64(PMULL_STRIDE);
+		for (int k = 0; k < PMULL_ACCS - 1; k++) {
+			uint64_t d = uint64_t(PMULL_ACCS - 1 - k) * 16;
+			cascade_lo[k] = PmullFoldConst64(d + 8);
+			cascade_hi[k] = PmullFoldConst64(d);
+		}
+	}
+};
+
+// The 128-bit vector ops the folding kernel needs, per ISA.
+#ifdef DUCKDB_CRC_AARCH64_PMULL
+typedef uint64x2_t CrcVec128;
+DUCKDB_CRC_TARGET_PMULL inline CrcVec128 VecLoad(const unsigned char *p) {
+	return vreinterpretq_u64_u8(vld1q_u8(p));
+}
+DUCKDB_CRC_TARGET_PMULL inline void VecStore(unsigned char *p, CrcVec128 v) {
+	vst1q_u8(p, vreinterpretq_u8_u64(v));
+}
+DUCKDB_CRC_TARGET_PMULL inline CrcVec128 VecXor(CrcVec128 a, CrcVec128 b) {
+	return veorq_u64(a, b);
+}
+DUCKDB_CRC_TARGET_PMULL inline CrcVec128 VecFromU64(uint64_t lo) {
+	return vcombine_u64(vcreate_u64(lo), vcreate_u64(0));
+}
+//! clmul(acc_lo, c_lo) ^ clmul(acc_hi, c_hi)
+DUCKDB_CRC_TARGET_PMULL inline CrcVec128 PmullFold(CrcVec128 acc, uint64_t c_lo, uint64_t c_hi) {
+	poly128_t lo = vmull_p64((poly64_t)vgetq_lane_u64(acc, 0), (poly64_t)c_lo);
+	poly128_t hi = vmull_p64((poly64_t)vgetq_lane_u64(acc, 1), (poly64_t)c_hi);
+	return veorq_u64(vreinterpretq_u64_p128(lo), vreinterpretq_u64_p128(hi));
+}
+#else // DUCKDB_CRC_X86_PCLMUL
+typedef __m128i CrcVec128;
+DUCKDB_CRC_TARGET_PMULL inline CrcVec128 VecLoad(const unsigned char *p) {
+	return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+}
+DUCKDB_CRC_TARGET_PMULL inline void VecStore(unsigned char *p, CrcVec128 v) {
+	_mm_storeu_si128(reinterpret_cast<__m128i *>(p), v);
+}
+DUCKDB_CRC_TARGET_PMULL inline CrcVec128 VecXor(CrcVec128 a, CrcVec128 b) {
+	return _mm_xor_si128(a, b);
+}
+DUCKDB_CRC_TARGET_PMULL inline CrcVec128 VecFromU64(uint64_t lo) {
+	return _mm_set_epi64x(0, int64_t(lo));
+}
+//! clmul(acc_lo, c_lo) ^ clmul(acc_hi, c_hi)
+DUCKDB_CRC_TARGET_PMULL inline CrcVec128 PmullFold(CrcVec128 acc, uint64_t c_lo, uint64_t c_hi) {
+	__m128i consts = _mm_set_epi64x(int64_t(c_hi), int64_t(c_lo));
+	return _mm_xor_si128(_mm_clmulepi64_si128(acc, consts, 0x00), _mm_clmulepi64_si128(acc, consts, 0x11));
+}
+#endif
+
+DUCKDB_CRC_TARGET_PMULL uint64_t HwRegPmull64(uint64_t r, const unsigned char *p, size_t len) {
+	if (len < PMULL_STRIDE) {
+		return EngineCrc64Nvme::SlicedReg(r, p, len);
+	}
+	static const PmullConsts64 c;
+	CrcVec128 acc[PMULL_ACCS];
+	for (int k = 0; k < PMULL_ACCS; k++) {
+		acc[k] = VecLoad(p + 16 * k);
+	}
+	// the incoming register enters through the first 8 message bytes
+	acc[0] = VecXor(acc[0], VecFromU64(r));
+	p += PMULL_STRIDE;
+	len -= PMULL_STRIDE;
+	while (len >= PMULL_STRIDE) {
+		for (int k = 0; k < PMULL_ACCS; k++) {
+			acc[k] = VecXor(PmullFold(acc[k], c.stride_lo, c.stride_hi), VecLoad(p + 16 * k));
+		}
+		p += PMULL_STRIDE;
+		len -= PMULL_STRIDE;
+	}
+	// fold the 8 accumulators into the last one
+	CrcVec128 last = acc[PMULL_ACCS - 1];
+	for (int k = 0; k < PMULL_ACCS - 1; k++) {
+		last = VecXor(last, PmullFold(acc[k], c.cascade_lo[k], c.cascade_hi[k]));
+	}
+	// reduce: the accumulator's 16 bytes pushed through the table kernel from
+	// register 0 are the register of everything folded; then the tail.
+	unsigned char acc_bytes[16];
+	VecStore(acc_bytes, last);
+	return EngineCrc64Nvme::SlicedReg(EngineCrc64Nvme::SlicedReg(0, acc_bytes, 16), p, len);
+}
+
+#endif // DUCKDB_CRC_HW_CLMUL64
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -199,14 +526,32 @@ T PortableValue(T crc, const void *data, size_t len) {
 //===--------------------------------------------------------------------===//
 
 uint32_t Crc32Ieee(uint32_t crc, const void *data, size_t len) {
+#ifdef DUCKDB_CRC_AARCH64_CRC // the x86-64 crc32 instruction cannot do IEEE
+	if (HasHwCrc32()) {
+		auto p = static_cast<const unsigned char *>(data);
+		return EngineCrc32Ieee::RegOut(HwReg32<false>(EngineCrc32Ieee::RegIn(crc), p, len));
+	}
+#endif
 	return PortableValue<EngineCrc32Ieee, MULTI_LANES_32>(crc, data, len);
 }
 
 uint32_t Crc32c(uint32_t crc, const void *data, size_t len) {
+#ifdef DUCKDB_CRC_HW_CRC32
+	if (HasHwCrc32()) {
+		auto p = static_cast<const unsigned char *>(data);
+		return EngineCrc32c::RegOut(HwReg32<true>(EngineCrc32c::RegIn(crc), p, len));
+	}
+#endif
 	return PortableValue<EngineCrc32c, MULTI_LANES_32>(crc, data, len);
 }
 
 uint64_t Crc64Nvme(uint64_t crc, const void *data, size_t len) {
+#ifdef DUCKDB_CRC_HW_CLMUL64
+	if (len >= PMULL_THRESHOLD && HasHwPmull()) {
+		auto p = static_cast<const unsigned char *>(data);
+		return EngineCrc64Nvme::RegOut(HwRegPmull64(EngineCrc64Nvme::RegIn(crc), p, len));
+	}
+#endif
 	return PortableValue<EngineCrc64Nvme, MULTI_LANES_64>(crc, data, len);
 }
 
@@ -221,5 +566,37 @@ uint32_t Crc32cCombine(uint32_t crc_a, uint32_t crc_b, uint64_t len_b) {
 uint64_t Crc64NvmeCombine(uint64_t crc_a, uint64_t crc_b, uint64_t len_b) {
 	return EngineCrc64Nvme::Combine(crc_a, crc_b, len_b);
 }
+
+namespace crc_detail {
+
+bool Crc32IeeeHardwareAvailable() {
+#ifdef DUCKDB_CRC_AARCH64_CRC
+	return HasHwCrc32();
+#else
+	return false; // the x86-64 crc32 instruction only implements Castagnoli
+#endif
+}
+
+bool Crc32cHardwareAvailable() {
+	return HasHwCrc32();
+}
+
+bool Crc64NvmeHardwareAvailable() {
+	return HasHwPmull();
+}
+
+uint32_t Crc32IeeePortable(uint32_t crc, const void *data, size_t len) {
+	return PortableValue<EngineCrc32Ieee, MULTI_LANES_32>(crc, data, len);
+}
+
+uint32_t Crc32cPortable(uint32_t crc, const void *data, size_t len) {
+	return PortableValue<EngineCrc32c, MULTI_LANES_32>(crc, data, len);
+}
+
+uint64_t Crc64NvmePortable(uint64_t crc, const void *data, size_t len) {
+	return PortableValue<EngineCrc64Nvme, MULTI_LANES_64>(crc, data, len);
+}
+
+} // namespace crc_detail
 
 } // namespace duckdb

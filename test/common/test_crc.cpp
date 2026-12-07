@@ -81,6 +81,32 @@ TEST_CASE("CRC known answers (aws-checksums vectors)", "[crc]") {
 	REQUIRE(Crc64Nvme(0, "", 0) == 0);
 }
 
+// The public entry points (hardware kernels where this CPU has them) against
+// the portable path: every length mod 64, lengths on both sides of all
+// internal dispatch thresholds, rotating misaligned offsets, random starting
+// values.
+TEST_CASE("CRC hardware vs portable agreement", "[crc]") {
+	auto buf = RandomBuffer(64 * 1024);
+	if (!crc_detail::Crc32cHardwareAvailable()) {
+		WARN("no hardware CRC32C on this platform - hardware agreement not covered");
+	}
+	if (!crc_detail::Crc64NvmeHardwareAvailable()) {
+		WARN("no hardware CRC-64/NVMe on this platform - hardware agreement not covered");
+	}
+	for (size_t residue = 0; residue < 64; residue++) {
+		for (size_t base : {size_t(0), size_t(64), size_t(1024), size_t(16384)}) {
+			size_t len = base + residue;
+			const uint8_t *p = buf.data() + (residue % 16);
+			uint32_t start32 = uint32_t(Rng());
+			REQUIRE(Crc32c(start32, p, len) == crc_detail::Crc32cPortable(start32, p, len));
+			uint32_t startieee = uint32_t(Rng());
+			REQUIRE(Crc32Ieee(startieee, p, len) == crc_detail::Crc32IeeePortable(startieee, p, len));
+			uint64_t start64 = Rng();
+			REQUIRE(Crc64Nvme(start64, p, len) == crc_detail::Crc64NvmePortable(start64, p, len));
+		}
+	}
+}
+
 // The streaming update API: random chunkings equal one-shot (chunks cross the
 // internal dispatch thresholds in both directions).
 TEST_CASE("CRC chunked equals one-shot", "[crc]") {
